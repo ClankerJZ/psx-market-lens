@@ -5,6 +5,8 @@ No values in this file are scraped or intended to represent actual securities.
 from __future__ import annotations
 
 import argparse
+import random
+from datetime import date, timedelta
 from pathlib import Path
 
 from psx_scraper.storage import init_db, insert_snapshots, upsert_bars
@@ -36,6 +38,50 @@ POLL_TIMES = [
     "2026-07-22T06:00:00Z",
     "2026-07-22T06:30:00Z",
 ]
+
+HISTORY_END = date(2026, 7, 21)
+HISTORY_WEEKDAYS = 261  # ≈ one calendar year of weekday trading history
+
+
+def _history_dates(end: date = HISTORY_END, count: int = HISTORY_WEEKDAYS) -> list[date]:
+    days: list[date] = []
+    current = end
+    while len(days) < count:
+        if current.weekday() < 5:
+            days.append(current)
+        current -= timedelta(days=1)
+    return list(reversed(days))
+
+
+def _history_bars() -> list[dict]:
+    """Deterministic fictional daily bars: a seeded, mean-reverting walk per symbol."""
+    dates = _history_dates()
+    bars: list[dict] = []
+    for symbol, _sector, base, base_volume in INSTRUMENTS:
+        rng = random.Random(f"fictional-{symbol}")
+        close = round(base * (0.82 + 0.08 * rng.random()), 2)
+        for day in dates:
+            ldcp = close
+            drift = (base - close) * 0.01
+            open_price = round(close * (1 + rng.uniform(-0.008, 0.008)), 2)
+            close = round(max(1.0, close + drift + close * rng.uniform(-0.02, 0.02)), 2)
+            high = round(max(open_price, close) * (1 + rng.uniform(0.0, 0.012)), 2)
+            low = round(min(open_price, close) * (1 - rng.uniform(0.0, 0.012)), 2)
+            change = round(close - ldcp, 2)
+            bars.append({
+                "trade_date": day.isoformat(),
+                "security_type": "equity",
+                "symbol": symbol,
+                "ldcp": ldcp,
+                "open": open_price,
+                "high": high,
+                "low": low,
+                "close": close,
+                "change": change,
+                "change_pct": round(change / ldcp * 100, 2),
+                "volume": int(base_volume * (0.55 + 0.9 * rng.random())),
+            })
+    return bars
 
 
 def _snapshot_rows(poll_index: int) -> list[dict]:
@@ -75,24 +121,7 @@ def build_sample_database(db_path: Path, *, overwrite: bool = False) -> Path:
     for poll_index, observed_at in enumerate(POLL_TIMES):
         insert_snapshots(db_path, _snapshot_rows(poll_index), observed_at)
 
-    latest = _snapshot_rows(len(POLL_TIMES) - 1)
-    bars = [
-        {
-            "trade_date": "2026-07-21",
-            "security_type": "equity",
-            "symbol": row["symbol"],
-            "ldcp": row["ldcp"],
-            "open": row["open"],
-            "high": row["high"],
-            "low": row["low"],
-            "close": row["current"],
-            "change": row["change"],
-            "change_pct": row["change_pct"],
-            "volume": row["volume"],
-        }
-        for row in latest
-    ]
-    upsert_bars(db_path, bars)
+    upsert_bars(db_path, _history_bars())
     return db_path
 
 
@@ -105,7 +134,8 @@ def main() -> None:
     if db_path.exists() and not args.force:
         parser.error(f"refusing to overwrite {db_path}; choose another path or pass --force")
     path = build_sample_database(db_path, overwrite=args.force)
-    print(f"wrote {len(INSTRUMENTS)} fictional symbols across {len(POLL_TIMES)} polls to {path}")
+    print(f"wrote {len(INSTRUMENTS)} fictional symbols across {len(POLL_TIMES)} polls "
+          f"and {HISTORY_WEEKDAYS} weekday history bars each to {path}")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,12 @@ def _dates(start: date, end: date):
         current += timedelta(days=1)
 
 
+def _year_range(today: date | None = None) -> tuple[date, date]:
+    """Deterministic ~365-day window ending today; `today` is injectable for tests."""
+    end = today if today is not None else date.today()
+    return end - timedelta(days=365), end
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Permissioned PSX Data Portal scraper PoC")
     parser.add_argument("--db", default="psx.db", help="SQLite database path")
@@ -46,6 +52,21 @@ def build_parser():
     )
     demo.add_argument("--out", default="dashboard.html",
                       help="Output HTML file path (default: %(default)s)")
+    year = sub.add_parser(
+        "year",
+        help="Backfill ~the previous 365 days of weekday history, then build the dashboard",
+        description="Collect official daily OHLCV for approximately the previous 365 "
+                    "calendar days through today (weekdays only) using the conservative "
+                    "paced request loop, then fetch one current market-watch snapshot "
+                    "so the dashboard knows today's stock universe, then render the "
+                    "offline dashboard. This issues one permissioned request per weekday "
+                    "(~260 requests, paced by --pause) plus a single unpaced "
+                    "market-watch request.",
+    )
+    year.add_argument("--pause", type=float, default=1.0,
+                      help="Seconds between requests; set to permission terms (default: %(default)s)")
+    year.add_argument("--out", default="dashboard.html",
+                      help="Output HTML file path (default: %(default)s)")
     return parser
 
 
@@ -66,6 +87,23 @@ def main(argv=None):
             count = collect_snapshot(client, db, observed)
             out = generate_dashboard(db, Path(args.out))
             print(f"stored {count} market rows at {observed} in {db}; wrote dashboard to {out}")
+        elif args.command == "year":
+            start, end = _year_range()
+            total = 0
+            for index, day in enumerate(_dates(start, end)):
+                if index:
+                    time.sleep(max(args.pause, 0))
+                count = collect_historical(client, db, day.isoformat())
+                total += count
+                print(f"{day}: {count} rows")
+            # One market-watch request so the dashboard can filter daily bars to
+            # the current stock universe; a single request needs no --pause pacing.
+            observed = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            universe_count = collect_snapshot(client, db, observed)
+            out = generate_dashboard(db, Path(args.out))
+            print(f"upserted {total} historical rows and stored {universe_count} "
+                  f"current stock-universe snapshot rows at {observed} in {db}; "
+                  f"wrote dashboard to {out}")
         elif args.command == "historical":
             date.fromisoformat(args.date)
             count = collect_historical(client, db, args.date)
