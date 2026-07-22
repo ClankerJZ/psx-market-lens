@@ -1,19 +1,19 @@
 # PSX Market Lens
 
-A permissioned PSX Data Portal proof of concept that **collects market snapshots and historical OHLCV, stores them in SQLite, and generates a polished offline dashboard you can open or share as one HTML file**.
+A permissioned PSX Data Portal proof of concept that **collects official daily OHLCV history and market snapshots into SQLite, and generates an offline stock-history explorer you can open or share as one HTML file**.
 
-> **Data semantics:** market-watch data is captured through polling. It is a timestamped snapshot—not an exchange tick feed and not a claim of real-time execution data.
+The primary experience is the **Stock History Explorer**: a dark, market-style view with symbol search, an interactive closing-price line/area chart, aligned volume bars, and 1M/3M/6M/1Y/ALL range controls — all rendered from canonical `daily_bars` rows. A secondary **Latest Market Snapshot** section follows with breadth, leaderboards, and the full market table.
+
+> **Data semantics:** the history chart is built from **official daily OHLCV bars** collected per trading date. Market-watch data is captured through polling; it is a timestamped snapshot — not an exchange tick feed, not history, and not a claim of real-time execution data. Snapshots are never silently treated as historical bars.
 
 ## What the demo shows
 
-- Market breadth: symbols, advancers, decliners, unchanged, volume
-- Top gainers, losers, and most-active symbols
-- Sector-level breadth and volume
-- Searchable and sortable full-market table
-- Intraday range position for every symbol
-- Poll-over-poll breadth when multiple snapshots exist
+- **Stock History Explorer (primary):** per-symbol closing-price line/area chart with volume bars, crosshair/tooltip details, gridlines and date axes, range filtering in the browser, and visible coverage/freshness/source information
+- Symbol search and selection across the current market-watch stock universe with records in `daily_bars` (or a contract-filtered history-only fallback)
+- Latest Close, daily Change and Change %, Open, High, Low, and Volume for the selected symbol
+- Secondary snapshot section: market breadth, top gainers/losers/most-active, sector summary, searchable and sortable full-market table, poll-over-poll breadth
 - Snapshot-versus-daily-bar symbol-coverage comparison and quality checks
-- A visible freshness/provenance banner on every generated dashboard
+- A visible freshness/provenance banner on the snapshot section
 
 The dashboard is self-contained: **no web server, CDN, JavaScript framework, external font, or chart library is needed to view it.**
 
@@ -24,17 +24,17 @@ git clone https://github.com/ClankerJZ/psx-market-lens.git
 cd psx-market-lens
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
-.venv/bin/psx-scraper --db psx.db demo --out dashboard.html
+.venv/bin/psx-scraper --db psx.db year --out dashboard.html
 open dashboard.html                 # macOS
 ```
 
 On Linux, use `xdg-open dashboard.html`; on Windows, double-click the file.
 
-The `demo` command performs one approved market-watch poll, stores it, and produces the dashboard. Run it again later with the same database to add another poll and enable poll-over-poll visuals.
+The `year` command backfills approximately the previous 365 calendar days of official daily OHLCV (weekdays only), then fetches **one current market-watch snapshot** so the dashboard knows today's stock universe, and finally renders the dashboard. **That is roughly 260 permissioned historical requests, one per trading date, paced by `--pause` (default 1.0 s), plus a single market-watch request** — the lone trailing request is not paced, since pacing exists to space out the repeated historical loop. Only run it within your written PSX authorization. For a quicker look without history, `demo` performs one approved market-watch poll and renders the (snapshot-only) dashboard.
 
 ## Reliable offline presentation
 
-The repository includes a deterministic **synthetic** dataset builder so the interface can be demonstrated without network access or redistributing PSX data:
+The repository includes a deterministic **synthetic** dataset builder so the interface — including the full year-long history chart — can be demonstrated without network access or redistributing PSX data. It creates about one year (261 weekday dates) of fictional daily bars per symbol plus a few snapshot polls:
 
 ```bash
 .venv/bin/python examples/build_sample_db.py --db sample.db
@@ -71,6 +71,10 @@ psx-scraper --db psx.db historical 2026-07-21
 
 # Weekday backfill with a conservative pause
 psx-scraper --db psx.db backfill 2026-07-01 2026-07-21 --pause 1.0
+
+# Backfill ~the previous 365 days (weekdays only, ~260 requests), take one
+# market-watch snapshot for the current stock universe, then build the dashboard
+psx-scraper --db psx.db year --pause 1.0 --out dashboard.html
 
 # Build the dashboard from existing data
 psx-scraper --db psx.db dashboard --out dashboard.html
@@ -115,7 +119,16 @@ Each row is keyed by `(observed_at, symbol)`. Repeated collection preserves sepa
 
 ### `daily_bars`
 
-Each row is keyed by `(trade_date, security_type, symbol)`. Re-collecting the same date updates the canonical record rather than creating duplicates.
+Each row is keyed by `(trade_date, security_type, symbol)`. Re-collecting the same date updates the canonical record rather than creating duplicates. These official daily OHLCV rows are the sole source for the Stock History Explorer chart.
+
+### Stock-universe filtering in the explorer
+
+PSX's historical pages label monthly futures contracts (for example `HBL-JUL`, `OGDC-AUG`, `AGP-APRB`) as broad *equity*, so `security_type` alone cannot separate stocks from futures. The dashboard therefore decides which daily-bar symbols count as stocks like this:
+
+- **With snapshots (preferred):** if `market_snapshots` has rows, the symbols in the **latest** `observed_at` poll form the current stock universe — the same set of current stock symbols the official market-watch page exposes (including suspended listings it still shows). Only daily-bar symbols in that universe appear in the explorer, its dropdown, the coverage dates, and the daily-bar reconciliation. Older polls never leak stale or delisted symbols in.
+- **History-only fallback:** if the database has no snapshot rows at all, the explorer stays useful offline but excludes obvious contract symbols containing a hyphen; non-hyphenated equity symbols are kept.
+
+The `year` command captures a fresh market-watch snapshot after its historical backfill precisely so the preferred universe path applies to its dashboard.
 
 ## Development
 
@@ -140,10 +153,14 @@ The suite covers:
 - Idempotent historical persistence
 - Independent snapshot persistence
 - Collection orchestration
+- Chronological history loading, coverage reporting, and injection-safe JSON embedding
+- Current-market-watch stock-universe filtering (latest poll wins) and the history-only hyphen-contract fallback
+- Explorer-before-snapshot page ordering, chart/range-control hooks, and empty/one-day/null/hostile/large-history states
 - Empty, null, hostile-string, and multi-poll dashboard states
 - Self-contained output and data provenance language
 - Search/sort markup, accessible chart titles, and keyboard sorting
-- CLI dashboard and end-to-end demo workflows
+- CLI dashboard, demo, and deterministic `year` backfill workflows
+- Deterministic year-long fictional sample history
 
 ## Safety and release boundaries
 

@@ -5,6 +5,8 @@ file with inline CSS, JS, and SVG so it can be opened without a server.
 """
 from __future__ import annotations
 
+import json
+import math
 import sqlite3
 from datetime import datetime, timezone
 from html import escape
@@ -52,6 +54,10 @@ def load_dashboard_data(db_path: str | Path) -> dict:
         "latest_observed_at": None,
         "bars_date": None,
         "bars_symbols": set(),
+        "history": {},
+        "history_symbols": [],
+        "history_first_date": None,
+        "history_last_date": None,
     }
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
@@ -71,13 +77,130 @@ def load_dashboard_data(db_path: str | Path) -> dict:
                 data["rows"] = [dict(row) for row in conn.execute(
                     "SELECT * FROM market_snapshots WHERE observed_at = ? ORDER BY symbol",
                     (data["latest_observed_at"],))]
+        # PSX labels monthly futures contracts (HBL-JUL, OGDC-AUG, …) as broad
+        # equity, so `security_type = 'equity'` alone still admits futures. The
+        # latest market-watch poll lists exactly the current stock universe, so
+        # when snapshots exist that universe decides which daily-bar symbols are
+        # stocks; without snapshots, fall back to dropping hyphenated contract
+        # names so an offline/history-only database stays useful.
+        universe = {row["symbol"] for row in data["rows"] if row["symbol"]} or None
         if "daily_bars" in tables:
-            bars_date = conn.execute("SELECT MAX(trade_date) FROM daily_bars").fetchone()[0]
-            if bars_date is not None:
-                data["bars_date"] = bars_date
-                data["bars_symbols"] = {row[0] for row in conn.execute(
-                    "SELECT DISTINCT symbol FROM daily_bars WHERE trade_date = ?", (bars_date,))}
+            # The explorer is a stock-history view: only equities qualify, so debt,
+            # futures, and other security types never masquerade as stock history.
+            per_symbol: dict[str, dict[str, dict]] = {}
+            for row in conn.execute("""
+                SELECT trade_date, symbol, open, high, low, close, change, change_pct, volume
+                FROM daily_bars WHERE security_type = 'equity'
+                ORDER BY trade_date, symbol
+            """):
+                bar = dict(row)
+                if universe is not None:
+                    if bar["symbol"] not in universe:
+                        continue
+                elif "-" in bar["symbol"]:
+                    continue
+                for key in ("open", "high", "low", "close", "change", "change_pct", "volume"):
+                    value = bar[key]
+                    if isinstance(value, float) and not math.isfinite(value):
+                        bar[key] = None
+                per_symbol.setdefault(bar["symbol"], {})[bar["trade_date"]] = bar
+            for symbol in sorted(per_symbol):
+                bars = [per_symbol[symbol][d] for d in sorted(per_symbol[symbol])]
+                data["history"][symbol] = bars
+                data["history_symbols"].append({
+                    "symbol": symbol,
+                    "first_date": bars[0]["trade_date"],
+                    "last_date": bars[-1]["trade_date"],
+                    "bar_count": len(bars),
+                })
+            if data["history_symbols"]:
+                data["history_first_date"] = min(s["first_date"] for s in data["history_symbols"])
+                data["history_last_date"] = max(s["last_date"] for s in data["history_symbols"])
+                data["bars_date"] = data["history_last_date"]
+                data["bars_symbols"] = {
+                    symbol for symbol, by_date in per_symbol.items()
+                    if data["bars_date"] in by_date}
     return data
+
+
+def _history_json(data: dict) -> str:
+    """Serialize daily_bars history as embedded JSON safe in every HTML script-data
+    parser state: each literal `<` becomes the equivalent \\u003c escape, and
+    non-finite floats are rejected outright (loading already nulls them)."""
+    payload = {
+        "symbols": data["history_symbols"],
+        "series": {
+            symbol: [[bar["trade_date"], bar["open"], bar["high"], bar["low"],
+                      bar["close"], bar["change"], bar["change_pct"], bar["volume"]]
+                     for bar in bars]
+            for symbol, bars in data["history"].items()
+        },
+    }
+    return json.dumps(payload, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
+
+
+def _history_explorer(data: dict) -> str:
+    symbols = data["history_symbols"]
+    options = "".join(
+        f'<option value="{escape(entry["symbol"], quote=True)}">{escape(entry["symbol"])}</option>'
+        for entry in symbols)
+    if symbols:
+        coverage = (f'{_esc(data["history_first_date"])} → {_esc(data["history_last_date"])} · '
+                    f'{len(symbols)} symbol(s)')
+        empty_hidden = " hidden"
+        first_symbol = _esc(symbols[0]["symbol"])
+    else:
+        coverage = "no historical dates collected yet"
+        empty_hidden = ""
+        first_symbol = "—"
+    ranges = "".join(
+        f'<button type="button" class="hx-range{" active" if label == "ALL" else ""}" '
+        f'data-range="{label}" aria-pressed="{"true" if label == "ALL" else "false"}">{label}</button>'
+        for label in ("1M", "3M", "6M", "1Y", "ALL"))
+    stats = "".join(
+        f'<div class="hx-stat"><div class="hx-label">{label}</div>'
+        f'<div class="hx-value" id="{stat_id}">—</div></div>'
+        for label, stat_id in [
+            ("Close", "explorer-close"), ("Change", "explorer-change"),
+            ("Change %", "explorer-change-pct"), ("Open", "explorer-open"),
+            ("High", "explorer-high"), ("Low", "explorer-low"),
+            ("Volume", "explorer-volume"),
+        ])
+    return f"""
+<section id="history-explorer" aria-label="Stock history explorer">
+  <div class="hx-head">
+    <h2>Stock History Explorer</h2>
+    <span class="hx-badge">Official daily OHLCV</span>
+  </div>
+  <p class="hx-meta">Source: official PSX daily OHLCV bars (<code>daily_bars</code>) ·
+    {coverage} · dashboard generated {_esc(data["generated_at"])}</p>
+  <div class="hx-controls">
+    <input id="explorer-search" type="search" placeholder="Search symbol…"
+           aria-label="Search symbols">
+    <select id="explorer-symbol" aria-label="Select symbol">{options}</select>
+    <div class="hx-ranges" role="group" aria-label="Date range">{ranges}</div>
+  </div>
+  <div class="hx-selected">
+    <h3 id="explorer-heading">{first_symbol}</h3>
+    <span class="hx-meta" id="explorer-range-label"></span>
+  </div>
+  <div class="hx-stats">{stats}</div>
+  <p id="explorer-empty" class="hx-empty"{empty_hidden}>No historical daily bars in the
+    database yet — run the <code>historical</code>, <code>backfill</code>, or
+    <code>year</code> command to collect official history.</p>
+  <div class="hx-charts">
+    <svg id="price-chart" viewBox="0 0 960 340" role="img"
+         aria-label="Closing price history chart">
+      <title>Closing price history</title>
+    </svg>
+    <svg id="volume-chart" viewBox="0 0 960 120" role="img"
+         aria-label="Daily traded volume chart">
+      <title>Daily traded volume</title>
+    </svg>
+    <div id="explorer-tooltip" hidden></div>
+  </div>
+  <script id="history-data" type="application/json">{_history_json(data)}</script>
+</section>"""
 
 
 def _freshness_banner(data: dict) -> str:
@@ -424,6 +547,63 @@ td.sym { font-weight: 650; }
   margin-right: 6px; }
 footer { color: var(--muted); font-size: 12px; text-align: center; }
 code { background: rgba(0,0,0,0.06); padding: 1px 5px; border-radius: 4px; }
+.overview-title { margin: 34px 0 14px; font-size: 20px; }
+#history-explorer { background: #0c1424; border-color: #22314f; color: #e7edf7; }
+#history-explorer h2, #history-explorer h3 { color: #f2f6fc; }
+#history-explorer code { background: rgba(255,255,255,0.12); }
+.hx-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.hx-head h2 { margin: 0; font-size: 20px; letter-spacing: -0.01em; }
+.hx-badge { background: #1d4f91; color: #dce9fb; font-size: 11px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.06em; padding: 3px 10px; border-radius: 999px; }
+.hx-meta { color: #8fa2c0; font-size: 13px; margin: 6px 0 14px; }
+.hx-controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+  margin-bottom: 14px; }
+#explorer-search, #explorer-symbol {
+  background: #101b31; color: #e7edf7; border: 1px solid #2c3d5f; border-radius: 8px;
+  padding: 8px 12px; font-size: 14px; min-width: 150px; max-width: 100%;
+}
+#explorer-search:focus, #explorer-symbol:focus { outline: 2px solid #4f8ef7;
+  outline-offset: 1px; }
+.hx-ranges { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.hx-range { background: #101b31; color: #b9c7de; border: 1px solid #2c3d5f;
+  border-radius: 8px; padding: 6px 12px; font-size: 13px; font-weight: 600;
+  cursor: pointer; }
+.hx-range.active { background: #1d4f91; border-color: #4f8ef7; color: #fff; }
+.hx-selected { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+.hx-selected h3 { margin: 0; font-size: 24px; letter-spacing: 0.02em;
+  text-transform: none; }
+.hx-selected .hx-meta { margin: 0; }
+.hx-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 10px; margin: 12px 0 16px; }
+.hx-stat { background: #101b31; border: 1px solid #22314f; border-radius: 10px;
+  padding: 10px 12px; min-width: 0; }
+.hx-label { font-size: 11px; color: #8fa2c0; text-transform: uppercase;
+  letter-spacing: 0.05em; }
+.hx-value { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums;
+  color: #e7edf7; overflow: hidden; text-overflow: ellipsis; }
+.hx-value.up { color: #34d399; }
+.hx-value.down { color: #f87171; }
+.hx-empty { color: #8fa2c0; font-style: italic; }
+.hx-charts { position: relative; }
+#price-chart, #volume-chart { width: 100%; height: auto; display: block; }
+#volume-chart { margin-top: 2px; }
+.hx-grid { stroke: rgba(255,255,255,0.08); stroke-width: 1; }
+.hx-grid-v { stroke: rgba(255,255,255,0.05); }
+.hx-tick { font-size: 11px; fill: #8fa2c0; }
+.hx-chart-note { font-size: 14px; fill: #8fa2c0; font-style: italic; }
+.hx-line { fill: none; stroke: #4f8ef7; stroke-width: 2; stroke-linejoin: round; }
+.hx-area { fill: rgba(79,142,247,0.16); stroke: none; }
+.hx-dot { fill: #4f8ef7; }
+.hx-crosshair { stroke: rgba(255,255,255,0.35); stroke-width: 1; stroke-dasharray: 3 3; }
+.hx-vol { fill: rgba(143,162,192,0.55); }
+.hx-vol.up { fill: rgba(52,211,153,0.65); }
+.hx-vol.down { fill: rgba(248,113,113,0.6); }
+#explorer-tooltip {
+  position: absolute; z-index: 5; background: #16223a; border: 1px solid #2c3d5f;
+  border-radius: 8px; padding: 8px 10px; font-size: 12px; color: #e7edf7;
+  pointer-events: none; min-width: 130px; box-shadow: 0 6px 18px rgba(0,0,0,0.4);
+}
+#explorer-tooltip strong { display: block; margin-bottom: 4px; color: #b9c7de; }
 """
 
 _JS = """
@@ -481,6 +661,322 @@ document.addEventListener('DOMContentLoaded', function () {
 """
 
 
+_EXPLORER_JS = """
+(function () {
+  var tag = document.getElementById('history-data');
+  var priceSvg = document.getElementById('price-chart');
+  var volumeSvg = document.getElementById('volume-chart');
+  if (!tag || !priceSvg || !volumeSvg) return;
+  var HISTORY;
+  try { HISTORY = JSON.parse(tag.textContent || '{}'); } catch (error) { HISTORY = {}; }
+  var series = HISTORY.series || {};
+  var symbols = (HISTORY.symbols || []).map(function (s) { return s.symbol; });
+  var select = document.getElementById('explorer-symbol');
+  var search = document.getElementById('explorer-search');
+  var heading = document.getElementById('explorer-heading');
+  var rangeLabel = document.getElementById('explorer-range-label');
+  var emptyBox = document.getElementById('explorer-empty');
+  var tooltip = document.getElementById('explorer-tooltip');
+  var buttons = Array.prototype.slice.call(document.querySelectorAll('.hx-range'));
+  var stats = {
+    close: document.getElementById('explorer-close'),
+    change: document.getElementById('explorer-change'),
+    changePct: document.getElementById('explorer-change-pct'),
+    open: document.getElementById('explorer-open'),
+    high: document.getElementById('explorer-high'),
+    low: document.getElementById('explorer-low'),
+    volume: document.getElementById('explorer-volume')
+  };
+  var SVG = 'http://www.w3.org/2000/svg';
+  var RANGE_DAYS = { '1M': 31, '3M': 92, '6M': 183, '1Y': 366 };
+  var PRICE = { w: 960, h: 340, top: 20, right: 18, bottom: 30, left: 66 };
+  var VOL = { w: 960, h: 120, top: 10, right: 18, bottom: 26, left: 66 };
+  var state = { symbol: symbols[0] || null, range: 'ALL' };
+  var hover = null;
+
+  function el(parent, name, attrs, text) {
+    var node = document.createElementNS(SVG, name);
+    for (var key in attrs) node.setAttribute(key, attrs[key]);
+    if (text !== undefined) node.textContent = text;
+    parent.appendChild(node);
+    return node;
+  }
+  function fmt(value, digits) {
+    if (value === null || value === undefined || isNaN(value)) return '\\u2014';
+    return Number(value).toLocaleString('en-US', {
+      minimumFractionDigits: digits, maximumFractionDigits: digits });
+  }
+  function fmtSigned(value, digits, suffix) {
+    if (value === null || value === undefined || isNaN(value)) return '\\u2014';
+    return (value >= 0 ? '+' : '\\u2212') + fmt(Math.abs(value), digits) + (suffix || '');
+  }
+  function fmtInt(value) {
+    if (value === null || value === undefined || isNaN(value)) return '\\u2014';
+    return Number(value).toLocaleString('en-US');
+  }
+  function abbr(value) {
+    if (value >= 1e9) return (value / 1e9).toFixed(1) + 'B';
+    if (value >= 1e6) return (value / 1e6).toFixed(1) + 'M';
+    if (value >= 1e3) return (value / 1e3).toFixed(1) + 'K';
+    return String(Math.round(value));
+  }
+  function signClass(value) {
+    if (value === null || value === undefined || isNaN(value)) return '';
+    return value > 0 ? 'up' : value < 0 ? 'down' : '';
+  }
+  function setStat(node, text, cls) {
+    node.textContent = text;
+    node.className = 'hx-value' + (cls ? ' ' + cls : '');
+  }
+  function visibleBars() {
+    var bars = state.symbol ? (series[state.symbol] || []) : [];
+    if (!bars.length || state.range === 'ALL') return bars;
+    var cutoff = new Date(bars[bars.length - 1][0] + 'T00:00:00Z');
+    cutoff.setUTCDate(cutoff.getUTCDate() - RANGE_DAYS[state.range]);
+    var cutoffIso = cutoff.toISOString().slice(0, 10);
+    return bars.filter(function (bar) { return bar[0] >= cutoffIso; });
+  }
+  function xAt(area, index, count) {
+    var plot = area.w - area.left - area.right;
+    return count <= 1 ? area.left + plot / 2 : area.left + index * plot / (count - 1);
+  }
+  function clearSvg(svg, title) {
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    el(svg, 'title', {}, title);
+    svg.setAttribute('aria-label', title);
+  }
+
+  function renderPrice(bars) {
+    hover = null;
+    clearSvg(priceSvg, 'Closing price history for ' + (state.symbol || 'no symbol'));
+    var points = [];
+    bars.forEach(function (bar, index) {
+      if (bar[4] !== null && bar[4] !== undefined) points.push({ i: index, close: bar[4] });
+    });
+    if (!points.length) {
+      el(priceSvg, 'text', { x: PRICE.w / 2, y: PRICE.h / 2, 'class': 'hx-chart-note',
+        'text-anchor': 'middle' }, 'No closing prices in this range');
+      return;
+    }
+    var min = Infinity, max = -Infinity;
+    points.forEach(function (p) {
+      min = Math.min(min, p.close); max = Math.max(max, p.close);
+    });
+    if (min === max) {
+      var bump = Math.max(1, Math.abs(min) * 0.05);
+      min -= bump; max += bump;
+    }
+    var pad = (max - min) * 0.06;
+    min -= pad; max += pad;
+    var baseY = PRICE.h - PRICE.bottom;
+    var plotH = baseY - PRICE.top;
+    function y(value) { return PRICE.top + (max - value) / (max - min) * plotH; }
+    for (var t = 0; t < 5; t++) {
+      var value = max - t * (max - min) / 4;
+      var gy = y(value);
+      el(priceSvg, 'line', { x1: PRICE.left, y1: gy, x2: PRICE.w - PRICE.right, y2: gy,
+        'class': 'hx-grid' });
+      el(priceSvg, 'text', { x: PRICE.left - 8, y: gy + 4, 'class': 'hx-tick',
+        'text-anchor': 'end' }, fmt(value, 2));
+    }
+    var labelEvery = Math.max(1, Math.ceil(bars.length / 6));
+    bars.forEach(function (bar, index) {
+      if (index % labelEvery !== 0 && index !== bars.length - 1) return;
+      var gx = xAt(PRICE, index, bars.length);
+      el(priceSvg, 'line', { x1: gx, y1: PRICE.top, x2: gx, y2: baseY,
+        'class': 'hx-grid hx-grid-v' });
+      el(priceSvg, 'text', { x: gx, y: PRICE.h - 8, 'class': 'hx-tick',
+        'text-anchor': index === bars.length - 1 ? 'end' : 'middle' }, bar[0]);
+    });
+    var line = '';
+    points.forEach(function (p, j) {
+      line += (j ? 'L' : 'M') + xAt(PRICE, p.i, bars.length).toFixed(1) + ',' +
+              y(p.close).toFixed(1);
+    });
+    var first = points[0], last = points[points.length - 1];
+    var area = line +
+      'L' + xAt(PRICE, last.i, bars.length).toFixed(1) + ',' + baseY +
+      'L' + xAt(PRICE, first.i, bars.length).toFixed(1) + ',' + baseY + 'Z';
+    el(priceSvg, 'path', { d: area, 'class': 'hx-area' });
+    el(priceSvg, 'path', { d: line, 'class': 'hx-line' });
+    if (points.length === 1) {
+      el(priceSvg, 'circle', { cx: xAt(PRICE, first.i, bars.length),
+        cy: y(first.close), r: 4, 'class': 'hx-dot' });
+    }
+    hover = {
+      bars: bars,
+      y: y,
+      line: el(priceSvg, 'line', { x1: 0, y1: PRICE.top, x2: 0, y2: baseY,
+        'class': 'hx-crosshair', visibility: 'hidden' }),
+      dot: el(priceSvg, 'circle', { r: 4, 'class': 'hx-dot', visibility: 'hidden' })
+    };
+    var overlay = el(priceSvg, 'rect', { x: PRICE.left, y: PRICE.top,
+      width: PRICE.w - PRICE.left - PRICE.right, height: plotH, fill: 'transparent' });
+    overlay.addEventListener('mousemove', onHover);
+    overlay.addEventListener('mouseleave', hideHover);
+  }
+
+  function onHover(event) {
+    if (!hover || !hover.bars.length) return;
+    var rect = priceSvg.getBoundingClientRect();
+    var mx = (event.clientX - rect.left) * PRICE.w / rect.width;
+    var count = hover.bars.length;
+    var plot = PRICE.w - PRICE.left - PRICE.right;
+    var index = count <= 1 ? 0 : Math.round((mx - PRICE.left) / plot * (count - 1));
+    index = Math.max(0, Math.min(count - 1, index));
+    var bar = hover.bars[index];
+    var gx = xAt(PRICE, index, count);
+    hover.line.setAttribute('x1', gx);
+    hover.line.setAttribute('x2', gx);
+    hover.line.setAttribute('visibility', 'visible');
+    if (bar[4] !== null && bar[4] !== undefined) {
+      hover.dot.setAttribute('cx', gx);
+      hover.dot.setAttribute('cy', hover.y(bar[4]));
+      hover.dot.setAttribute('visibility', 'visible');
+    } else {
+      hover.dot.setAttribute('visibility', 'hidden');
+    }
+    tooltip.textContent = '';
+    var head = document.createElement('strong');
+    head.textContent = bar[0];
+    tooltip.appendChild(head);
+    [['Open', fmt(bar[1], 2)], ['High', fmt(bar[2], 2)], ['Low', fmt(bar[3], 2)],
+     ['Close', fmt(bar[4], 2)], ['Volume', fmtInt(bar[7])]].forEach(function (pair) {
+      var row = document.createElement('div');
+      row.textContent = pair[0] + ': ' + pair[1];
+      tooltip.appendChild(row);
+    });
+    tooltip.hidden = false;
+    var wrap = tooltip.parentNode.getBoundingClientRect();
+    var left = event.clientX - wrap.left + 14;
+    if (left > wrap.width - 160) left -= 185;
+    tooltip.style.left = Math.max(0, left) + 'px';
+    tooltip.style.top = (event.clientY - wrap.top + 12) + 'px';
+  }
+  function hideHover() {
+    if (hover) {
+      hover.line.setAttribute('visibility', 'hidden');
+      hover.dot.setAttribute('visibility', 'hidden');
+    }
+    tooltip.hidden = true;
+  }
+
+  function renderVolume(bars) {
+    clearSvg(volumeSvg, 'Daily traded volume for ' + (state.symbol || 'no symbol'));
+    var baseY = VOL.h - VOL.bottom;
+    el(volumeSvg, 'line', { x1: VOL.left, y1: baseY, x2: VOL.w - VOL.right, y2: baseY,
+      'class': 'hx-grid' });
+    var hasVolume = false, vmax = 0;
+    bars.forEach(function (bar) {
+      if (bar[7] !== null && bar[7] !== undefined) {
+        hasVolume = true;
+        vmax = Math.max(vmax, bar[7]);
+      }
+    });
+    if (!hasVolume) {
+      el(volumeSvg, 'text', { x: VOL.w / 2, y: VOL.h / 2, 'class': 'hx-chart-note',
+        'text-anchor': 'middle' }, 'No volume data in this range');
+      return;
+    }
+    el(volumeSvg, 'text', { x: VOL.left - 8, y: VOL.top + 8, 'class': 'hx-tick',
+      'text-anchor': 'end' }, abbr(vmax));
+    var plotH = baseY - VOL.top;
+    var plotW = VOL.w - VOL.left - VOL.right;
+    var slot = bars.length > 1 ? plotW / (bars.length - 1) : plotW;
+    var barW = Math.max(1, Math.min(14, slot * 0.7));
+    var prevClose = null;
+    bars.forEach(function (bar, index) {
+      var cls = 'hx-vol';
+      if (bar[4] !== null && prevClose !== null) {
+        cls += bar[4] >= prevClose ? ' up' : ' down';
+      }
+      if (bar[4] !== null && bar[4] !== undefined) prevClose = bar[4];
+      if (bar[7] === null || bar[7] === undefined) return;
+      var height = vmax ? Math.max(1, bar[7] / vmax * plotH) : 1;
+      var gx = xAt(VOL, index, bars.length);
+      el(volumeSvg, 'rect', { x: (gx - barW / 2).toFixed(1),
+        y: (baseY - height).toFixed(1), width: barW.toFixed(1),
+        height: height.toFixed(1), 'class': cls });
+    });
+  }
+
+  function renderStats(bars) {
+    var last = bars.length ? bars[bars.length - 1] : null;
+    var prev = bars.length > 1 ? bars[bars.length - 2] : null;
+    var change = last ? last[5] : null;
+    var pct = last ? last[6] : null;
+    if (last && change === null && last[4] !== null && prev && prev[4] !== null) {
+      change = last[4] - prev[4];
+      pct = prev[4] ? change / prev[4] * 100 : null;
+    }
+    setStat(stats.close, last ? fmt(last[4], 2) : '\\u2014', signClass(change));
+    setStat(stats.change, last ? fmtSigned(change, 2) : '\\u2014', signClass(change));
+    setStat(stats.changePct, last ? fmtSigned(pct, 2, '%') : '\\u2014', signClass(pct));
+    setStat(stats.open, last ? fmt(last[1], 2) : '\\u2014');
+    setStat(stats.high, last ? fmt(last[2], 2) : '\\u2014');
+    setStat(stats.low, last ? fmt(last[3], 2) : '\\u2014');
+    setStat(stats.volume, last ? fmtInt(last[7]) : '\\u2014');
+    if (bars.length) {
+      rangeLabel.textContent = bars[0][0] + ' \\u2192 ' + bars[bars.length - 1][0] +
+        ' \\u00b7 ' + bars.length + ' trading day(s) \\u00b7 latest official bar ' +
+        bars[bars.length - 1][0];
+    } else {
+      rangeLabel.textContent = state.symbol ? 'No bars in the selected range' : '';
+    }
+  }
+
+  function render() {
+    hideHover();
+    if (!symbols.length) {
+      renderStats([]);
+      renderPrice([]);
+      renderVolume([]);
+      return;
+    }
+    emptyBox.hidden = true;
+    heading.textContent = state.symbol;
+    var bars = visibleBars();
+    renderStats(bars);
+    renderPrice(bars);
+    renderVolume(bars);
+  }
+
+  select.addEventListener('change', function () {
+    state.symbol = select.value;
+    render();
+  });
+  search.addEventListener('input', function () {
+    var query = search.value.trim().toLowerCase();
+    var match = null;
+    Array.prototype.forEach.call(select.options, function (option) {
+      var hit = option.value.toLowerCase().indexOf(query) !== -1;
+      option.hidden = query !== '' && !hit;
+      if (hit && match === null) match = option.value;
+    });
+    if (query && match !== null && match !== state.symbol) {
+      select.value = match;
+      state.symbol = match;
+      render();
+    }
+  });
+  buttons.forEach(function (button) {
+    button.addEventListener('click', function () {
+      buttons.forEach(function (other) {
+        other.classList.remove('active');
+        other.setAttribute('aria-pressed', 'false');
+      });
+      button.classList.add('active');
+      button.setAttribute('aria-pressed', 'true');
+      state.range = button.getAttribute('data-range');
+      render();
+    });
+  });
+  window.addEventListener('resize', hideHover);
+  render();
+})();
+"""
+
+
 def render_dashboard(data: dict) -> str:
     rows = data["rows"]
     return f"""<!doctype html>
@@ -488,15 +984,19 @@ def render_dashboard(data: dict) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PSX Market Dashboard</title>
+<title>PSX Stock History Explorer</title>
 <style>{_CSS}</style>
 </head>
 <body>
 <main>
 <header class="page">
-  <h1>PSX Market Dashboard</h1>
-  <p>Offline view of the permissioned PSX Data Portal proof-of-concept database.</p>
+  <h1>PSX Stock History Explorer</h1>
+  <p>Official daily OHLCV history from the permissioned PSX Data Portal proof-of-concept
+     database, with the latest polled market snapshot as secondary context.</p>
 </header>
+{_history_explorer(data)}
+<div id="market-overview">
+<h2 class="overview-title">Latest Market Snapshot <span class="muted">(secondary — polled, not history)</span></h2>
 {_freshness_banner(data)}
 {_kpi_cards(data)}
 {_leaderboards(rows)}
@@ -504,9 +1004,11 @@ def render_dashboard(data: dict) -> str:
 {_trend_section(data["polls"])}
 {_market_table(rows)}
 {_data_quality(data)}
+</div>
 <footer>Generated {_esc(data["generated_at"])} · self-contained file, no external assets.</footer>
 </main>
-<script>{_JS}</script>
+<script>{_JS}
+{_EXPLORER_JS}</script>
 </body>
 </html>
 """
