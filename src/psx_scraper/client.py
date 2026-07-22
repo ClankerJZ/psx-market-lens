@@ -16,7 +16,7 @@ class PSXClient:
             base_url=base_url,
             timeout=timeout,
             transport=transport,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={
                 "User-Agent": "PSX-Permissioned-PoC/0.1 (+authorized research prototype)",
                 "Accept": "text/html,application/json",

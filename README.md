@@ -12,7 +12,7 @@ A permissioned PSX Data Portal proof of concept that **collects market snapshots
 - Searchable and sortable full-market table
 - Intraday range position for every symbol
 - Poll-over-poll breadth when multiple snapshots exist
-- Snapshot-versus-daily-bar reconciliation and quality checks
+- Snapshot-versus-daily-bar symbol-coverage comparison and quality checks
 - A visible freshness/provenance banner on every generated dashboard
 
 The dashboard is self-contained: **no web server, CDN, JavaScript framework, external font, or chart library is needed to view it.**

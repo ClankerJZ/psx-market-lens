@@ -212,3 +212,33 @@ def test_cli_subcommand_help_documents_out(command, capsys):
         main([command, "--help"])
     assert excinfo.value.code == 0
     assert "--out" in capsys.readouterr().out
+
+
+def test_dashboard_refuses_to_overwrite_input_database(tmp_path):
+    from psx_scraper.dashboard import generate_dashboard
+
+    db = _seeded_db(tmp_path)
+    original = db.read_bytes()
+
+    with pytest.raises(ValueError, match="database"):
+        generate_dashboard(db, db)
+
+    assert db.read_bytes() == original
+
+
+@pytest.mark.parametrize("alias_kind", ["symlink", "hardlink"])
+def test_dashboard_refuses_filesystem_alias_of_input_database(tmp_path, alias_kind):
+    from psx_scraper.dashboard import generate_dashboard
+
+    db = _seeded_db(tmp_path)
+    original = db.read_bytes()
+    alias = tmp_path / "dashboard.html"
+    if alias_kind == "symlink":
+        alias.symlink_to(db)
+    else:
+        alias.hardlink_to(db)
+
+    with pytest.raises(ValueError, match="database"):
+        generate_dashboard(db, alias)
+
+    assert db.read_bytes() == original

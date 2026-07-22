@@ -513,7 +513,14 @@ def render_dashboard(data: dict) -> str:
 
 
 def generate_dashboard(db_path: str | Path, out_path: str | Path) -> Path:
-    """Render the dashboard for `db_path` and write it to `out_path`."""
+    """Render the dashboard without allowing output to alias the source database."""
+    database = Path(db_path)
     out = Path(out_path)
-    out.write_text(render_dashboard(load_dashboard_data(db_path)), encoding="utf-8")
+
+    same_resolved_path = database.resolve() == out.resolve()
+    same_existing_file = database.exists() and out.exists() and database.samefile(out)
+    if same_resolved_path or same_existing_file:
+        raise ValueError("dashboard output must not be the input database or a filesystem alias of it")
+
+    out.write_text(render_dashboard(load_dashboard_data(database)), encoding="utf-8")
     return out
